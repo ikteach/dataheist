@@ -615,10 +615,18 @@
         const before = document.getElementById('resultBefore');
         const after = document.getElementById('resultImage');
         before.src = objectUrl;
-        after.src = resultUrl;
         await new Promise((resolve, reject) => {
-          after.onload = resolve;
+          after.onload = () => resolve();
           after.onerror = () => reject(new Error('The processed image was created but its preview could not be loaded.'));
+          after.src = resultUrl;
+
+          if (after.complete) {
+            if (after.naturalWidth > 0) {
+              resolve();
+            } else {
+              reject(new Error('The processed image was created but its preview could not be loaded.'));
+            }
+          }
         });
 
         processingBox.hidden = true;

@@ -37,8 +37,8 @@ REQUIREMENTS = BASE_DIR / "requirements.txt"
 HOST = os.environ.get("AI_MEDIA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AI_MEDIA_PORT", "5000"))
 LOCAL_URL = f"http://{HOST}:{PORT}"
-AUTO_TUNNEL = os.environ.get("AI_MEDIA_AUTO_TUNNEL", "1").lower() not in {
-    "0", "false", "no", "off"
+AUTO_TUNNEL = os.environ.get("AI_MEDIA_AUTO_TUNNEL", "0").strip().lower() in {
+    "1", "true", "yes", "on"
 }
 MAX_FILE_SIZE = 100 * 1024 * 1024
 
@@ -326,7 +326,7 @@ def private_result(upload_id: str) -> Path | None:
     # Search date folders while keeping existing API URLs unchanged.
     if UPLOAD_DIR.is_dir():
         for date_folder in sorted(UPLOAD_DIR.iterdir(), reverse=True):
-            if not date_folder.is_dir() or not re.fullmatch(r"\\d{4}-\\d{2}-\\d{2}", date_folder.name):
+            if not date_folder.is_dir() or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_folder.name):
                 continue
             for result in date_folder.glob(f"{upload_id}_enhanced.*"):
                 if result.is_file():
@@ -437,6 +437,22 @@ def install_cloudflared_debian() -> str | None:
     return installed
 
 
+TUNNEL_STATUS_FILE = BASE_DIR / "cloudflared.status"
+
+
+def clear_tunnel_status(pid: int | None = None) -> None:
+    try:
+        if not TUNNEL_STATUS_FILE.is_file():
+            return
+        if pid is not None:
+            lines = TUNNEL_STATUS_FILE.read_text().splitlines()
+            if not lines or lines[0] != str(pid):
+                return
+        TUNNEL_STATUS_FILE.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not clear Cloudflare status file.")
+
+
 def start_tunnel(cloudflared_path: str) -> subprocess.Popen | None:
     command = [
         cloudflared_path, "tunnel", "--no-autoupdate",
@@ -460,21 +476,36 @@ def start_tunnel(cloudflared_path: str) -> subprocess.Popen | None:
     def read_tunnel_output():
         url_pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
         assert process.stdout is not None
-        for line in process.stdout:
-            line = line.rstrip()
-            match = url_pattern.search(line)
-            if match:
-                say("PUBLIC HTTPS LINK: " + match.group(0))
-            elif line:
-                # Keep the terminal useful without flooding it with debug output.
-                if "ERR" in line or "error" in line.lower() or "INF" in line:
-                    say("Cloudflare: " + line[:500])
+        try:
+            for line in process.stdout:
+                line = line.rstrip()
+                match = url_pattern.search(line)
+                if match and process.poll() is None:
+                    url = match.group(0)
+                    try:
+                        temporary = TUNNEL_STATUS_FILE.with_name(
+                            TUNNEL_STATUS_FILE.name + ".tmp"
+                        )
+                        temporary.write_text(f"{process.pid}\n{url}\n")
+                        temporary.replace(TUNNEL_STATUS_FILE)
+                    except OSError:
+                        logger.exception("Could not save Cloudflare tunnel status.")
+                    say("PUBLIC HTTPS LINK: " + url)
+                elif line:
+                    if "ERR" in line or "error" in line.lower() or "INF" in line:
+                        say("Cloudflare: " + line[:500])
+        finally:
+            clear_tunnel_status(process.pid)
 
     threading.Thread(target=read_tunnel_output, daemon=True).start()
     return process
 
 
 def main() -> None:
+    # nohup/background launch can inherit SIGINT as ignored.
+    # Restore Python's normal handler so KeyboardInterrupt runs cleanup.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
     say("Checking local server configuration...")
     say(f"Project directory: {BASE_DIR}")
     say(f"Python environment: {VENV_DIR}")
@@ -506,6 +537,7 @@ def main() -> None:
         say("Press Ctrl+C to stop the server and tunnel.")
         while True:
             if tunnel_process is not None and tunnel_process.poll() is not None:
+                clear_tunnel_status(tunnel_process.pid)
                 say("Cloudflare tunnel stopped. Local server is still running.")
                 tunnel_process = None
             time.sleep(1)
@@ -519,6 +551,8 @@ def main() -> None:
                 tunnel_process.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 tunnel_process.kill()
+        if tunnel_process is not None:
+            clear_tunnel_status(tunnel_process.pid)
         server.shutdown()
         server_thread.join(timeout=3)
         say("Server and tunnel stopped.")
