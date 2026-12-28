@@ -438,6 +438,10 @@ def install_cloudflared_debian() -> str | None:
 
 
 TUNNEL_STATUS_FILE = BASE_DIR / "cloudflared.status"
+# Isolated config path — prevents cloudflared from reading ~/.cloudflared/config.yml
+# (named-tunnel configs carry a catch-all http_status:404 that swallows quick
+# tunnel traffic and produces the edge 404 symptom).
+TUNNEL_ISOLATED_CONFIG = BASE_DIR / ".cloudflared-quick.yml"
 
 
 def clear_tunnel_status(pid: int | None = None) -> None:
@@ -453,10 +457,36 @@ def clear_tunnel_status(pid: int | None = None) -> None:
         logger.warning("Could not clear Cloudflare status file.")
 
 
+def _prepare_isolated_config() -> str:
+    """Write a minimal comment-only config so cloudflared cannot pick up
+    a named-tunnel config from ~/.cloudflared/config.yml."""
+    try:
+        TUNNEL_ISOLATED_CONFIG.write_text("# isolated quick-tunnel config\n")
+    except OSError:
+        logger.exception("Could not write isolated cloudflared config.")
+        return "/dev/null"
+    return str(TUNNEL_ISOLATED_CONFIG)
+
+
+def _force_local_host_header(host: str, port: int) -> dict[str, str]:
+    """cloudflared's quick tunnel forwards with a Host: <trycloudflare host>
+    header. Flask's route matching doesn't care, but some WSGI setups and
+    proxies do — force a local Host header on the origin request."""
+    return {"http": f"http://{host}:{port}"}
+
+
 def start_tunnel(cloudflared_path: str) -> subprocess.Popen | None:
+    isolated_config = _prepare_isolated_config()
+
     command = [
-        cloudflared_path, "tunnel", "--no-autoupdate",
+        cloudflared_path,
+        "--config", isolated_config,
+        "--no-autoupdate",
+        "tunnel",
+        "--no-autoupdate",
         "--url", LOCAL_URL,
+        "--protocol", "http2",
+        "--hostname", "localhost",
     ]
     say("Starting Cloudflare Quick Tunnel...")
     say("Command: " + " ".join(command))
